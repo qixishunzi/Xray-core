@@ -291,7 +291,14 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
 	}
 
 	sniffingRequest := content.SniffingRequest
+	shaper, err := admit(ctx)
+	if err != nil {
+		return nil, err
+	}
 	inbound, outbound := d.getLink(ctx)
+	if shaper != nil {
+		shapePipes(ctx, shaper, inbound, outbound)
+	}
 	if !sniffingRequest.Enabled {
 		go d.routedDispatch(ctx, outbound, destination)
 	} else {
@@ -346,7 +353,14 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 		content = new(session.Content)
 		ctx = session.ContextWithContent(ctx, content)
 	}
+	shaper, err := admit(ctx)
+	if err != nil {
+		return err
+	}
 	outbound = WrapLink(ctx, d.policy, d.stats, outbound)
+	if shaper != nil {
+		shapeLink(ctx, shaper, outbound)
+	}
 	sniffingRequest := content.SniffingRequest
 	if !sniffingRequest.Enabled {
 		d.routedDispatch(ctx, outbound, destination)
