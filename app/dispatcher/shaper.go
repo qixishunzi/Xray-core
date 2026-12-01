@@ -149,13 +149,26 @@ func (r *shapedReader) Interrupt() { common.Interrupt(r.reader) }
 
 func (r *shapedReader) Close() error { return common.Close(r.reader) }
 
+// shape wraps w in sw. A user stats writer stays outermost: the splice path
+// (proxy.CopyRawConnIfExist) finds it by type to credit kernel-copied bytes
+// to the user, and would silently skip user stats behind a wrapper.
+func shape(w buf.Writer, sw *shapedWriter) buf.Writer {
+	if st, ok := w.(*SizeStatWriter); ok {
+		sw.Writer = st.Writer
+		st.Writer = sw
+		return st
+	}
+	sw.Writer = w
+	return sw
+}
+
 // shapePipes attaches s to the two pipe halves created by Dispatch: the
 // inbound writes client data into inboundLink.Writer (uplink) and the outbound
 // writes response data into outboundLink.Writer (downlink).
 func shapePipes(ctx context.Context, s Shaper, inboundLink, outboundLink *transport.Link) {
 	c := newShapedConn(ctx, s)
-	inboundLink.Writer = &shapedWriter{Writer: inboundLink.Writer, fn: s.Uplink, conn: c}
-	outboundLink.Writer = &shapedWriter{Writer: outboundLink.Writer, fn: s.Downlink, conn: c, release: true}
+	inboundLink.Writer = shape(inboundLink.Writer, &shapedWriter{fn: s.Uplink, conn: c})
+	outboundLink.Writer = shape(outboundLink.Writer, &shapedWriter{fn: s.Downlink, conn: c, release: true})
 }
 
 // shapeLink attaches s to a link handed to DispatchLink: its reader carries
@@ -163,5 +176,5 @@ func shapePipes(ctx context.Context, s Shaper, inboundLink, outboundLink *transp
 func shapeLink(ctx context.Context, s Shaper, link *transport.Link) {
 	c := newShapedConn(ctx, s)
 	link.Reader = &shapedReader{reader: link.Reader, fn: s.Uplink}
-	link.Writer = &shapedWriter{Writer: link.Writer, fn: s.Downlink, conn: c, release: true}
+	link.Writer = shape(link.Writer, &shapedWriter{fn: s.Downlink, conn: c, release: true})
 }

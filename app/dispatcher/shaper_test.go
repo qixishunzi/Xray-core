@@ -143,3 +143,47 @@ func must(m buf.MultiBuffer, err error) buf.MultiBuffer {
 	common.Must(err)
 	return m
 }
+
+// The user stats writer must stay the outermost writer: the splice path finds
+// it by type to credit kernel-copied bytes to the user.
+func TestShapingKeepsUserStatsWriterOutermost(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s := &testShaper{}
+	ur, uw := pipe.New()
+	dr, dw := pipe.New()
+	upStat, downStat := new(statsCounter), new(statsCounter)
+	in := &transport.Link{Reader: dr, Writer: &SizeStatWriter{Counter: upStat, Writer: uw}}
+	out := &transport.Link{Reader: ur, Writer: &SizeStatWriter{Counter: downStat, Writer: dw}}
+	shapePipes(ctx, s, in, out)
+
+	sw, ok := out.Writer.(*SizeStatWriter)
+	if !ok || sw.Counter != downStat {
+		t.Fatalf("downlink writer is %T, want the user stats writer", out.Writer)
+	}
+	if _, ok := in.Writer.(*SizeStatWriter); !ok {
+		t.Fatalf("uplink writer is %T, want the user stats writer", in.Writer)
+	}
+	if err := in.Writer.WriteMultiBuffer(mb(100)); err != nil {
+		t.Fatal(err)
+	}
+	if err := out.Writer.WriteMultiBuffer(mb(250)); err != nil {
+		t.Fatal(err)
+	}
+	if s.up.Load() != 100 || s.down.Load() != 250 || upStat.Value() != 100 || downStat.Value() != 250 {
+		t.Fatalf("shaper up=%d down=%d, stats up=%d down=%d", s.up.Load(), s.down.Load(), upStat.Value(), downStat.Value())
+	}
+	common.Close(out.Writer)
+	time.Sleep(20 * time.Millisecond)
+	if s.closed.Load() != 1 {
+		t.Fatalf("closing the stats writer must still release the shaper, ran %d times", s.closed.Load())
+	}
+	buf.ReleaseMulti(must(ur.ReadMultiBuffer()))
+	buf.ReleaseMulti(must(dr.ReadMultiBuffer()))
+}
+
+type statsCounter struct{ v atomic.Int64 }
+
+func (c *statsCounter) Value() int64      { return c.v.Load() }
+func (c *statsCounter) Set(v int64) int64 { return c.v.Swap(v) }
+func (c *statsCounter) Add(d int64) int64 { return c.v.Add(d) }
