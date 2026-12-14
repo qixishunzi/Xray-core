@@ -9,6 +9,7 @@ import (
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/transport"
 )
@@ -26,6 +27,37 @@ type Shaper interface {
 	Uplink(n int32) error
 	Downlink(n int32) error
 	Close()
+}
+
+// RouteObserver may be implemented by a Shaper to receive a race-free snapshot
+// of the connection's resolved/sniffed destination, content protocol, selected
+// outbound tag, and matched routing rule tag right before outbound dispatch.
+type RouteObserver interface {
+	OnRoute(target net.Destination, protocol, outboundTag, ruleTag string)
+}
+
+func notifyRoute(ctx context.Context, s Shaper, ruleTag string) {
+	ro, ok := s.(RouteObserver)
+	if !ok || ro == nil {
+		return
+	}
+	var target net.Destination
+	var outTag string
+	if obs := session.OutboundsFromContext(ctx); len(obs) > 0 {
+		ob := obs[len(obs)-1]
+		outTag = ob.Tag
+		target = ob.Target
+		if ob.RouteTarget.IsValid() && ob.RouteTarget.Address.Family().IsDomain() {
+			target = ob.RouteTarget
+		} else if !target.IsValid() {
+			target = ob.OriginalTarget
+		}
+	}
+	proto := ""
+	if c := session.ContentFromContext(ctx); c != nil {
+		proto = c.Protocol
+	}
+	ro.OnRoute(target, proto, outTag, ruleTag)
 }
 
 // Admitter is consulted for every dispatched connection that originates from
@@ -78,7 +110,11 @@ type shapedConn struct {
 
 func newShapedConn(ctx context.Context, s Shaper) *shapedConn {
 	c := &shapedConn{Shaper: s}
-	context.AfterFunc(ctx, c.release)
+	// TimeoutOnly flows (such as XUDP) outlive their initial Mux/XHTTP carrier
+	// context and terminate when their pipes/links close on inactivity or end.
+	if !session.TimeoutOnlyFromContext(ctx) {
+		context.AfterFunc(ctx, c.release)
+	}
 	return c
 }
 
@@ -120,8 +156,10 @@ func (w *shapedWriter) Interrupt() {
 // shapedReader calls fn after each read, before handing the data on. It keeps
 // the reader interfaces the dispatch path relies on (timeouts, interrupt).
 type shapedReader struct {
-	reader buf.Reader
-	fn     func(int32) error
+	reader  buf.Reader
+	fn      func(int32) error
+	conn    *shapedConn
+	release bool
 }
 
 func (r *shapedReader) check(mb buf.MultiBuffer, err error) (buf.MultiBuffer, error) {
@@ -145,9 +183,20 @@ func (r *shapedReader) ReadMultiBufferTimeout(d time.Duration) (buf.MultiBuffer,
 	return r.check(r.reader.ReadMultiBuffer())
 }
 
-func (r *shapedReader) Interrupt() { common.Interrupt(r.reader) }
+func (r *shapedReader) Interrupt() {
+	common.Interrupt(r.reader)
+	if r.release && r.conn != nil {
+		r.conn.release()
+	}
+}
 
-func (r *shapedReader) Close() error { return common.Close(r.reader) }
+func (r *shapedReader) Close() error {
+	err := common.Close(r.reader)
+	if r.release && r.conn != nil {
+		r.conn.release()
+	}
+	return err
+}
 
 // shape wraps w in sw. A user stats writer stays outermost: the splice path
 // (proxy.CopyRawConnIfExist) finds it by type to credit kernel-copied bytes
@@ -175,6 +224,6 @@ func shapePipes(ctx context.Context, s Shaper, inboundLink, outboundLink *transp
 // client data (uplink) and its writer goes back to the client (downlink).
 func shapeLink(ctx context.Context, s Shaper, link *transport.Link) {
 	c := newShapedConn(ctx, s)
-	link.Reader = &shapedReader{reader: link.Reader, fn: s.Uplink}
+	link.Reader = &shapedReader{reader: link.Reader, fn: s.Uplink, conn: c, release: true}
 	link.Writer = shape(link.Writer, &shapedWriter{fn: s.Downlink, conn: c, release: true})
 }

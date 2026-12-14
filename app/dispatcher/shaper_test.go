@@ -187,3 +187,63 @@ type statsCounter struct{ v atomic.Int64 }
 func (c *statsCounter) Value() int64      { return c.v.Load() }
 func (c *statsCounter) Set(v int64) int64 { return c.v.Swap(v) }
 func (c *statsCounter) Add(d int64) int64 { return c.v.Add(d) }
+
+type routeShaper struct {
+	testShaper
+	dest    net.Destination
+	proto   string
+	outTag  string
+	ruleTag string
+}
+
+func (s *routeShaper) OnRoute(target net.Destination, protocol, outboundTag, ruleTag string) {
+	s.dest = target
+	s.proto = protocol
+	s.outTag = outboundTag
+	s.ruleTag = ruleTag
+}
+
+func TestTimeoutOnlyCarrierCancelDoesNotPrematurelyReleaseShaper(t *testing.T) {
+	carrierCtx, cancelCarrier := context.WithCancel(context.Background())
+	ctx := session.ContextWithTimeoutOnly(carrierCtx, true)
+	s := &testShaper{}
+	ur, uw := pipe.New()
+	dr, dw := pipe.New()
+	in := &transport.Link{Reader: dr, Writer: uw}
+	out := &transport.Link{Reader: ur, Writer: dw}
+	shapePipes(ctx, s, in, out)
+
+	// Carrier closes while XUDP session continues on a new carrier.
+	cancelCarrier()
+	time.Sleep(20 * time.Millisecond)
+	if s.closed.Load() != 0 {
+		t.Fatalf("TimeoutOnly shaper closed prematurely on carrier cancel: closed=%d", s.closed.Load())
+	}
+	if err := in.Writer.WriteMultiBuffer(mb(64)); err != nil {
+		t.Fatal(err)
+	}
+	if s.up.Load() != 64 {
+		t.Fatalf("up=%d, want 64", s.up.Load())
+	}
+	common.Close(out.Writer)
+	if s.closed.Load() != 1 {
+		t.Fatalf("Close must run once when downlink pipe closes, ran %d times", s.closed.Load())
+	}
+	buf.ReleaseMulti(must(ur.ReadMultiBuffer()))
+}
+
+func TestNotifyRouteDeliversResolvedRouteSnapshot(t *testing.T) {
+	s := &routeShaper{}
+	ob := &session.Outbound{
+		OriginalTarget: net.TCPDestination(net.ParseAddress("1.1.1.1"), 443),
+		Target:         net.TCPDestination(net.ParseAddress("1.1.1.1"), 443),
+		RouteTarget:    net.TCPDestination(net.DomainAddress("example.com"), 443),
+		Tag:            "exit-jp",
+	}
+	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{ob})
+	ctx = session.ContextWithContent(ctx, &session.Content{Protocol: "tls"})
+	notifyRoute(ctx, s, "rule-streaming")
+	if s.dest.Address.Domain() != "example.com" || s.proto != "tls" || s.outTag != "exit-jp" || s.ruleTag != "rule-streaming" {
+		t.Fatalf("unexpected route snapshot: dest=%v proto=%q out=%q rule=%q", s.dest, s.proto, s.outTag, s.ruleTag)
+	}
+}

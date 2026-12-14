@@ -111,6 +111,9 @@ func (v *Dispatcher) Dispatch(ctx context.Context, destination net.Destination, 
 
 	conn, err := v.getInboundRay(ctx, destination)
 	if err != nil {
+		if payload != nil {
+			payload.Release()
+		}
 		errors.LogInfoInner(ctx, err, "failed to get inbound")
 		return
 	}
